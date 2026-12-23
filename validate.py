@@ -9,6 +9,8 @@ AMOUNT_MOST = Decimal("99999999.99")  # the largest amount a DECIMAL(10, 2) colu
 CENT = Decimal("0.01")
 FIELDS = ("title", "amount", "category", "date")
 ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+ISO_MONTH = re.compile(r"([0-9]{4})-([0-9]{2})")
+SEARCH_LONGEST = 100
 
 
 class Invalid(Exception):
@@ -74,6 +76,28 @@ def day(value, name="date"):
     except ValueError:
         raise Invalid(f"{name} isn't a real date: {value.strip()}") from None
 
+
+def month(value):
+    """A month written like 2026-12, as the date of its first day."""
+    found = ISO_MONTH.fullmatch(value.strip()) if isinstance(value, str) else None
+    if not found or not 1 <= int(found[2]) <= 12 or int(found[1]) < 1:
+        raise Invalid("month must look like 2026-12")
+    return date(int(found[1]), int(found[2]), 1)
+
+
+def whole(value, name, low, high):
+    """A whole number from low to high, written as text (as in a query string)."""
+    if not re.fullmatch(r"[0-9]{1,10}", value.strip()) or not low <= int(value) <= high:
+        raise Invalid(f"{name} must be a whole number from {low} to {high}")
+    return int(value)
+
+
+def search(value):
+    """Words to look for in titles."""
+    value = text(value, "q", SEARCH_LONGEST)
+    if not value:
+        raise Invalid("q can't be empty")
+    return value
 
 def expense(data, partial=False):
     """The fields of an expense from a JSON body. With partial=True (for edits), only the fields that were sent."""

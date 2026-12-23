@@ -1,5 +1,7 @@
 """Expense Tracker API: a Flask app that keeps track of your expenses in PostgreSQL."""
+import calendar
 import os
+from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
 
@@ -13,7 +15,10 @@ from database import Database
 from validate import Invalid
 
 COLUMNS = "id, title, amount, category, date"  # the order to_expense expects
-ID = "int(max=2147483647)"  # the largest id a SERIAL column holds; bigger ones get a 404, not a database error
+ID_MOST = 2147483647  # the largest id a SERIAL column holds
+FILTERS = ("from", "to", "month", "category", "q")
+PAGE = 50  # expenses per page unless the client asks for a different number, up to PAGE_MOST
+PAGE_MOST = 500
 
 api = Blueprint("api", __name__)
 
@@ -44,6 +49,13 @@ def create_app(config=None):
     return app
 
 
+@api.url_value_preprocessor
+def check_expense_id(endpoint, values):
+    # An id too big for the database can't exist: answer 404 here, before the database turns it down with an error
+    if values and values.get("expense_id", 0) > ID_MOST:
+        raise NotFound(f"No expense with id {values['expense_id']}")
+
+
 def connection():
     """This request's database connection, opened the first time the request needs it."""
     if "db" not in g:
@@ -57,11 +69,21 @@ def close_connection(error=None):
         conn.close()
 
 
-def run(sql, params=None):
-    """Runs one statement in its own transaction and returns the rows it gives back. If anything goes wrong,
-    the transaction is rolled back, so a failed request never leaves half its changes behind."""
+@contextmanager
+def transaction(snapshot=False):
+    """A cursor in one transaction: committed if the block finishes, rolled back if anything goes wrong, so a
+    failed request never leaves half its changes behind. With snapshot=True, every query in it sees the
+    database as it was at the first one, so counts and pages read together always agree."""
     conn = connection()
     with conn, conn.cursor() as cursor:
+        if snapshot:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        yield cursor
+
+
+def run(sql, params=None):
+    """Runs one statement in its own transaction and returns the rows it gives back."""
+    with transaction() as cursor:
         cursor.execute(sql, params)
         return cursor.fetchall() if cursor.description else []
 
@@ -76,6 +98,49 @@ def json_body():
     if data is None:
         raise Invalid('Send a JSON object in the body, like {"title": "Lunch", "amount": 12.50}')
     return data
+
+
+def month_end(first):
+    return first.replace(day=calendar.monthrange(first.year, first.month)[1])
+
+
+def like_pattern(words):
+    """A pattern that finds the words anywhere, with % and _ taken literally instead of as wildcards."""
+    return "%" + words.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def filters(args, allowed=FILTERS):
+    """The WHERE clause and its parameters for the filters in the query string:
+    from and to (dates, both included), or month; category; and q, words to look for in titles."""
+    for name in args:
+        if name not in allowed:
+            raise Invalid(f"Unknown parameter: {name[:50]}. This endpoint takes {', '.join(allowed)}.")
+    clauses, params = [], {}
+    if "month" in args:
+        if "from" in args or "to" in args:
+            raise Invalid("Use month, or from and to, not both")
+        params["from"] = validate.month(args["month"])
+        params["to"] = month_end(params["from"])
+    else:
+        if "from" in args:
+            params["from"] = validate.day(args["from"], "from")
+        if "to" in args:
+            params["to"] = validate.day(args["to"], "to")
+        if "from" in params and "to" in params and params["from"] > params["to"]:
+            raise Invalid("from must be on or before to")
+    if "from" in params:
+        clauses.append("date >= %(from)s")
+    if "to" in params:
+        clauses.append("date <= %(to)s")
+    if "category" in args:
+        params["category"] = validate.category(args["category"])
+        if params["category"] is None:
+            raise Invalid("category can't be empty")
+        clauses.append("lower(category) = %(category)s")  # lower() so rows saved before lowercasing match too
+    if "q" in args:
+        params["q"] = like_pattern(validate.search(args["q"]))
+        clauses.append("title ILIKE %(q)s")
+    return (" WHERE " + " AND ".join(clauses) if clauses else ""), params
 
 
 def to_expense(row):
@@ -95,11 +160,43 @@ def add_expense():
 
 @api.get("/expenses")
 def list_expenses():
-    rows = run(f"SELECT {COLUMNS} FROM expenses ORDER BY date DESC, id DESC")  # newest first
-    return jsonify([to_expense(row) for row in rows])
+    """Expenses newest first, a page at a time, with how many match the filters and their total."""
+    where, params = filters(request.args, FILTERS + ("limit", "offset"))
+    limit = validate.whole(request.args.get("limit", str(PAGE)), "limit", 1, PAGE_MOST)
+    offset = validate.whole(request.args.get("offset", "0"), "offset", 0, 10 ** 9)
+    with transaction(snapshot=True) as cursor:
+        cursor.execute(f"SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM expenses{where}", params)
+        count, total = cursor.fetchone()
+        cursor.execute(f"SELECT {COLUMNS} FROM expenses{where} ORDER BY date DESC, id DESC "
+                       "LIMIT %(limit)s OFFSET %(offset)s", {**params, "limit": limit, "offset": offset})
+        rows = cursor.fetchall()
+    return jsonify({"count": count, "total": float(total), "limit": limit, "offset": offset,
+                    "expenses": [to_expense(row) for row in rows]})
 
 
-@api.delete(f"/expenses/<{ID}:expense_id>")
+@api.get("/expenses/<int:expense_id>")
+def get_expense(expense_id):
+    rows = run(f"SELECT {COLUMNS} FROM expenses WHERE id = %s", (expense_id,))
+    if not rows:
+        raise NotFound(f"No expense with id {expense_id}")
+    return jsonify(to_expense(rows[0]))
+
+
+@api.patch("/expenses/<int:expense_id>")
+def edit_expense(expense_id):
+    """Changes only the fields sent."""
+    changes = validate.expense(json_body(), partial=True)
+    if not changes:
+        raise Invalid("Nothing to change. Send any of title, amount, category and date.")
+    # The column names come from validate.FIELDS, never from the client, so they're safe to put in the SQL
+    columns = ", ".join(f"{name} = %({name})s" for name in changes)
+    rows = run(f"UPDATE expenses SET {columns} WHERE id = %(id)s RETURNING {COLUMNS}", {**changes, "id": expense_id})
+    if not rows:
+        raise NotFound(f"No expense with id {expense_id}")
+    return jsonify(to_expense(rows[0]))
+
+
+@api.delete("/expenses/<int:expense_id>")
 def delete_expense(expense_id):
     if not run("DELETE FROM expenses WHERE id = %s RETURNING id", (expense_id,)):
         raise NotFound(f"No expense with id {expense_id}")
@@ -108,8 +205,10 @@ def delete_expense(expense_id):
 
 @api.get("/expenses/summary")
 def summary():
-    """Total spending per category, biggest first."""
-    rows = run("SELECT lower(category), SUM(amount), COUNT(*) FROM expenses GROUP BY 1 ORDER BY 2 DESC, 1")
+    """Total spending per category, biggest first. Takes the same filters as the list."""
+    where, params = filters(request.args)
+    rows = run(f"SELECT lower(category), SUM(amount), COUNT(*) FROM expenses{where} GROUP BY 1 ORDER BY 2 DESC, 1",
+               params)
     return jsonify([{"category": name, "total": float(total), "count": count} for name, total, count in rows])
 
 

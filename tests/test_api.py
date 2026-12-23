@@ -60,6 +60,14 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 201, self.json(response))
         return self.json(response)
 
+    def expenses(self, query=""):
+        response = self.client.get("/expenses" + query)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        return self.json(response)["expenses"]
+
+    def titles(self, query=""):
+        return [expense["title"] for expense in self.expenses(query)]
+
     def assertError(self, response, status, words):
         self.assertEqual(response.status_code, status, response.get_data(as_text=True))
         self.assertEqual(response.content_type, "application/json")
@@ -125,7 +133,7 @@ class AddTest(ApiTest):
         for body, words in cases:
             with self.subTest(body=body):
                 self.assertError(self.client.post("/expenses", json=body), 400, words)
-        self.assertEqual(self.json(self.client.get("/expenses")), [])
+        self.assertEqual(self.expenses(), [])
 
     def test_reads_raw_json_exactly(self):
         cases = [
@@ -148,18 +156,133 @@ class ListAndDeleteTest(ApiTest):
         older = self.add(title="Older", amount=1, date="2026-12-01")
         first = self.add(title="First today", amount=2)
         second = self.add(title="Second today", amount=3)
-        titles = [e["title"] for e in self.json(self.client.get("/expenses"))]
+        titles = [e["title"] for e in self.expenses()]
         self.assertEqual(titles, [second["title"], first["title"], older["title"]])
 
     def test_deletes(self):
         expense = self.add(title="Lunch", amount=5)
         response = self.client.delete(f"/expenses/{expense['id']}")
         self.assertEqual((response.status_code, response.data), (204, b""))
-        self.assertEqual(self.json(self.client.get("/expenses")), [])
+        self.assertEqual(self.expenses(), [])
         self.assertError(self.client.delete(f"/expenses/{expense['id']}"), 404, f"No expense with id {expense['id']}")
 
     def test_an_id_too_big_for_the_database_is_not_found(self):
-        self.assertError(self.client.delete("/expenses/99999999999"), 404, "Not Found")
+        for method in ("get", "patch", "delete"):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)("/expenses/99999999999", json={"amount": 1})
+                self.assertError(response, 404, "No expense with id 99999999999")
+
+
+class ViewAndEditTest(ApiTest):
+    def test_gets_one(self):
+        expense = self.add(title="Lunch", amount=5)
+        self.assertEqual(self.json(self.client.get(f"/expenses/{expense['id']}")), expense)
+        self.assertError(self.client.get("/expenses/999"), 404, "No expense with id 999")
+
+    def test_changes_only_the_fields_sent(self):
+        expense = self.add(title="Lunch", amount=5, category="food", date="2026-12-20")
+        response = self.client.patch(f"/expenses/{expense['id']}", json={"amount": "6.25"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.json(response), {**expense, "amount": 6.25})
+        edited = self.json(self.client.patch(f"/expenses/{expense['id']}",
+                                             json={"title": "Brunch", "category": None, "date": "2026-12-21"}))
+        self.assertEqual(edited, {**expense, "title": "Brunch", "amount": 6.25, "category": None,
+                                  "date": "2026-12-21"})
+        self.assertEqual(self.json(self.client.get(f"/expenses/{expense['id']}")), edited)  # and it's saved
+
+    def test_takes_back_a_whole_expense_with_its_id(self):
+        expense = self.add(title="Lunch", amount=5)
+        changed = {**expense, "title": "Late lunch"}
+        self.assertEqual(self.json(self.client.patch(f"/expenses/{expense['id']}", json=changed)), changed)
+
+    def test_turns_away_bad_edits_and_changes_nothing(self):
+        expense = self.add(title="Lunch", amount=5)
+        cases = [
+            ({}, "Nothing to change"),
+            ({"id": 5}, "Nothing to change"),
+            ({"amount": -1}, "amount must be more than 0"),
+            ({"title": None}, "title is required"),
+            ({"date": None}, "date can't be empty"),
+            ({"date": "soon"}, "date must be a date like 2026-12-23"),
+            ({"amount": 6, "colour": "red"}, "Unknown field: colour"),
+            ("not an object", "JSON object"),
+        ]
+        for body, words in cases:
+            with self.subTest(body=body):
+                self.assertError(self.client.patch(f"/expenses/{expense['id']}", json=body), 400, words)
+        self.assertEqual(self.expenses(), [expense])
+
+    def test_editing_a_missing_expense(self):
+        self.assertError(self.client.patch("/expenses/999", json={"amount": 1}), 404, "No expense with id 999")
+
+
+class FilterTest(ApiTest):
+    def setUp(self):
+        super().setUp()
+        self.add(title="Groceries", amount=54.2, category="Food", date="2026-11-28")
+        self.add(title="Bus pass", amount=30, category="transport", date="2026-11-30")
+        self.add(title="Lunch with Sam", amount=12.5, category="food", date="2026-12-01")
+        self.add(title="100% juice", amount=3.5, category="food", date="2026-12-15")
+        self.add(title="50_50 raffle", amount=5, date="2026-12-23")
+
+    def test_from_and_to_include_both_days(self):
+        self.assertEqual(self.titles("?from=2026-11-30&to=2026-12-15"), ["100% juice", "Lunch with Sam", "Bus pass"])
+        self.assertEqual(self.titles("?from=2026-12-15"), ["50_50 raffle", "100% juice"])
+        self.assertEqual(self.titles("?to=2026-11-28"), ["Groceries"])
+
+    def test_month(self):
+        self.assertEqual(self.titles("?month=2026-11"), ["Bus pass", "Groceries"])
+        self.assertEqual(self.titles("?month=2027-02"), [])
+
+    def test_category_ignores_case(self):
+        self.assertEqual(self.titles("?category=FOOD"), ["100% juice", "Lunch with Sam", "Groceries"])
+
+    def test_q_finds_words_in_titles_ignoring_case(self):
+        self.assertEqual(self.titles("?q=LUNCH"), ["Lunch with Sam"])
+        self.assertEqual(self.titles("?q=%25"), ["100% juice"])  # %25 is %: taken literally, not as a wildcard
+        self.assertEqual(self.titles("?q=_"), ["50_50 raffle"])  # _ too
+
+    def test_filters_combine(self):
+        self.assertEqual(self.titles("?month=2026-12&category=food&q=juice"), ["100% juice"])
+
+    def test_count_and_total_cover_every_page(self):
+        body = self.json(self.client.get("/expenses?category=food&limit=1"))
+        self.assertEqual((body["count"], body["total"], len(body["expenses"])), (3, 70.2, 1))
+
+    def test_pages(self):
+        self.assertEqual(self.titles("?limit=2"), ["50_50 raffle", "100% juice"])
+        self.assertEqual(self.titles("?limit=2&offset=2"), ["Lunch with Sam", "Bus pass"])
+        self.assertEqual(self.titles("?limit=2&offset=4"), ["Groceries"])
+        body = self.json(self.client.get("/expenses?offset=10"))
+        self.assertEqual((body["count"], body["limit"], body["offset"], body["expenses"]), (5, 50, 10, []))
+
+    def test_turns_away_bad_parameters(self):
+        cases = [
+            ("?from=yesterday", "from must be a date like 2026-12-23"),
+            ("?to=2026-02-30", "to isn't a real date"),
+            ("?from=2026-12-02&to=2026-12-01", "from must be on or before to"),
+            ("?month=2026-13", "month must look like 2026-12"),
+            ("?month=December", "month must look like 2026-12"),
+            ("?month=2026-12&from=2026-12-01", "Use month, or from and to, not both"),
+            ("?category=", "category can't be empty"),
+            ("?q=", "q can't be empty"),
+            ("?q=" + "x" * 101, "q can be at most 100 characters"),
+            ("?limit=0", "limit must be a whole number from 1 to 500"),
+            ("?limit=501", "limit must be a whole number from 1 to 500"),
+            ("?limit=ten", "limit must be a whole number from 1 to 500"),
+            ("?offset=-1", "offset must be a whole number from 0 to 1000000000"),
+            ("?categry=food", "Unknown parameter: categry"),
+        ]
+        for query, words in cases:
+            with self.subTest(query=query):
+                self.assertError(self.client.get("/expenses" + query), 400, words)
+
+    def test_summary_takes_the_same_filters(self):
+        self.assertEqual(self.json(self.client.get("/expenses/summary?month=2026-11")), [
+            {"category": "food", "total": 54.2, "count": 1},
+            {"category": "transport", "total": 30.0, "count": 1},
+        ])
+        self.assertError(self.client.get("/expenses/summary?limit=5"), 400, "Unknown parameter: limit")
 
 
 class SummaryTest(ApiTest):
@@ -211,14 +334,14 @@ class SchemaTest(ApiTest):
         sql("""CREATE TABLE expenses (id SERIAL PRIMARY KEY, title VARCHAR(100) NOT NULL,
                amount DECIMAL(10, 2) NOT NULL, category VARCHAR(50), date DATE DEFAULT CURRENT_DATE)""")
         sql("INSERT INTO expenses (title, amount, date) VALUES ('Refund', -5, '2026-03-07')")
-        self.assertEqual(self.json(self.client.get("/expenses"))[0]["amount"], -5.0)  # the old row still reads
+        self.assertEqual(self.expenses()[0]["amount"], -5.0)  # the old row still reads
         with self.assertRaises(psycopg2.errors.CheckViolation):  # but the database now refuses new ones
             sql("INSERT INTO expenses (title, amount) VALUES ('Refund', -5)")
 
     def test_starting_twice_is_safe(self):
         self.add(title="Lunch", amount=5)
         again = create_app({"DATABASE_URL": URL, "TODAY": lambda: self.today}).test_client()
-        self.assertEqual(len(self.json(again.get("/expenses"))), 1)
+        self.assertEqual(self.json(again.get("/expenses"))["count"], 1)
 
 
 if __name__ == "__main__":
