@@ -1,26 +1,51 @@
+"""Database connections, and the tables the app needs."""
+import threading
+
 import psycopg2
-import os
-from dotenv import load_dotenv
 
-load_dotenv()
+# Safe to run again and again: each statement only adds what's missing.
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS expenses (
+    id SERIAL PRIMARY KEY,
+    title VARCHAR(100) NOT NULL,
+    amount DECIMAL(10, 2) NOT NULL,
+    category VARCHAR(50),
+    date DATE DEFAULT CURRENT_DATE
+);
 
-def get_connection():
-    conn = psycopg2.connect(os.getenv("DATABASE_URL"))
-    return conn
+-- The app already turns away amounts of 0 or less. This makes the database refuse them too, whoever writes to it.
+-- NOT VALID checks new rows only, so a table made by the first version still works if it holds such a row.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                   WHERE conname = 'expenses_amount_positive' AND conrelid = 'expenses'::regclass) THEN
+        ALTER TABLE expenses ADD CONSTRAINT expenses_amount_positive CHECK (amount > 0) NOT VALID;
+    END IF;
+END $$;
 
-def init_db():
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS expenses (
-            id SERIAL PRIMARY KEY,
-            title VARCHAR(100) NOT NULL,
-            amount DECIMAL(10, 2) NOT NULL,
-            category VARCHAR(50),
-            date DATE DEFAULT CURRENT_DATE
-        )
-    """)
-    conn.commit()
-    cursor.close()
-    conn.close()
-    print("Database initialized!")
+CREATE INDEX IF NOT EXISTS expenses_newest_first ON expenses (date DESC, id DESC);
+"""
+
+
+class Database:
+    """Opens connections to one PostgreSQL database, and makes the tables the first time."""
+
+    def __init__(self, url):
+        self.url = url
+        self.ready = False  # True once the tables are known to exist
+        self.lock = threading.Lock()  # the server answers several requests at once, on separate threads
+
+    def connect(self):
+        # Give up after 5 seconds, instead of waiting forever for a database that's down
+        conn = psycopg2.connect(self.url, connect_timeout=5)
+        if not self.ready:
+            with self.lock:
+                if not self.ready:
+                    try:
+                        with conn, conn.cursor() as cursor:
+                            cursor.execute(SCHEMA)
+                    except Exception:
+                        conn.close()
+                        raise
+                    self.ready = True
+        return conn
