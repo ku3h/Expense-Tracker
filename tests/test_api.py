@@ -4,6 +4,7 @@ Point TEST_DATABASE_URL at a database whose name has "test" in it (the tests del
     createdb expense_tracker_test
     TEST_DATABASE_URL=postgresql://localhost/expense_tracker_test python3 -m unittest discover -s tests
 """
+import io
 import json
 import os
 import sys
@@ -368,6 +369,109 @@ class MonthlyReportTest(ApiTest):
     def test_turns_away_bad_parameters(self):
         self.assertError(self.client.get("/reports/monthly?month=2026-00"), 400, "month must look like 2026-12")
         self.assertError(self.client.get("/reports/monthly?from=2026-12-01"), 400, "Unknown parameter: from")
+
+
+class ExportTest(ApiTest):
+    def test_exports_oldest_first_with_the_filters(self):
+        self.add(title="Lunch, with Sam", amount=12.5, category="Food", date="2026-12-12")
+        self.add(title='The "good" coffee', amount=4, date="2026-12-02")
+        self.add(title="November rent", amount=900, category="rent", date="2026-11-01")
+        response = self.client.get("/expenses/export?month=2026-12")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "text/csv")
+        self.assertIn('filename="expenses.csv"', response.headers["Content-Disposition"])
+        self.assertEqual(response.get_data(as_text=True).splitlines(), [
+            "date,title,amount,category",
+            '2026-12-02,"The ""good"" coffee",4.00,',
+            '2026-12-12,"Lunch, with Sam",12.50,food',
+        ])
+
+    def test_titles_a_spreadsheet_would_run_are_made_plain_text(self):
+        self.add(title="=HYPERLINK(\"http://example.com\")", amount=1, date="2026-12-01")
+        self.add(title="@SUM(A1)", amount=1, category="+tip", date="2026-12-02")
+        lines = self.client.get("/expenses/export").get_data(as_text=True).splitlines()
+        self.assertEqual(lines[1:], ["2026-12-01,\"'=HYPERLINK(\"\"http://example.com\"\")\",1.00,",
+                                     "2026-12-02,'@SUM(A1),1.00,'+tip"])
+
+
+class ImportTest(ApiTest):
+    def send(self, text, **kwargs):
+        return self.client.post("/expenses/import", data=text.encode("utf-8"), content_type="text/csv", **kwargs)
+
+    def test_imports_every_row(self):
+        # Made in Excel: the invisible mark at the start, Windows line ends, columns in its own order, an extra one
+        text = ("\ufeffDate,Title,Amount,Category,Card\r\n"
+                "2026-12-01,Rent,900.00,Rent,Visa\r\n"
+                '2026-12-03,"Lunch, with Sam",12.5,,Visa\r\n'
+                ",Coffee,4,food,\r\n")
+        response = self.send(text)
+        self.assertEqual((response.status_code, self.json(response)), (201, {"imported": 3, "total": 916.5}))
+        self.assertEqual([(e["title"], e["amount"], e["category"], e["date"]) for e in self.expenses()], [
+            ("Coffee", 4.0, "food", "2026-12-23"),  # no date: today
+            ("Lunch, with Sam", 12.5, None, "2026-12-03"),
+            ("Rent", 900.0, "rent", "2026-12-01"),
+        ])
+
+    def test_imports_nothing_if_any_row_has_a_problem(self):
+        text = ("title,amount,date\n"
+                "Rent,900,2026-12-01\n"
+                "Refund,-20,2026-12-02\n"
+                "Lunch,12.5,2026-12-03\n"
+                ",4,2026-12-04\n"
+                "Taxi,15,yesterday\n")
+        response = self.send(text)
+        self.assertEqual(response.status_code, 400)
+        body = self.json(response)
+        self.assertIn("Nothing was imported, because 3 of the rows have problems", body["error"])
+        self.assertEqual(body["problems"], [
+            {"line": 3, "error": "amount must be more than 0"},
+            {"line": 5, "error": "title is required"},
+            {"line": 6, "error": "date must be a date like 2026-12-23"},
+        ])
+        self.assertEqual(self.expenses(), [])
+
+    def test_lists_at_most_20_problems(self):
+        body = self.json(self.send("title,amount\n" + "Lunch,free\n" * 25))
+        self.assertIn("25 of the rows have problems", body["error"])
+        self.assertEqual(len(body["problems"]), 20)
+
+    def test_turns_away_files_it_cant_use(self):
+        cases = [
+            ("", "The file is empty"),
+            ("title,amount\n", "no expenses in it"),
+            ("name,cost\nLunch,5\n", "Missing: title, amount"),
+            ("title,price\nLunch,5\n", "Missing: amount"),
+            ("title,amount,Amount\nLunch,5,6\n", "more than one amount column"),
+        ]
+        for text, words in cases:
+            with self.subTest(text=text):
+                self.assertError(self.send(text), 400, words)
+        self.assertError(self.client.post("/expenses/import", data=b"title,amount\n\xff\xfe,5\n"), 400,
+                         "must be UTF-8")
+        self.assertEqual(self.expenses(), [])
+
+    def test_a_null_byte_is_turned_away(self):
+        response = self.send("title,amount\nLun\u0000ch,5\n")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.expenses(), [])
+
+    def test_takes_a_form_upload(self):
+        upload = {"file": (io.BytesIO(b"title,amount\nLunch,5\n"), "expenses.csv")}
+        response = self.client.post("/expenses/import", data=upload, content_type="multipart/form-data")
+        self.assertEqual((response.status_code, self.json(response)["imported"]), (201, 1))
+        self.assertError(self.client.post("/expenses/import", data={}, content_type="multipart/form-data"), 400,
+                         "Send the CSV file")
+
+    def test_an_exported_file_imports_back_exactly(self):
+        for fields in ({"title": "=1+1", "amount": 2, "category": "-misc", "date": "2026-12-01"},
+                       {"title": 'Lunch, "the good one"', "amount": 12.5, "date": "2026-12-02"},
+                       {"title": "Café ☕", "amount": "0.99", "category": "Food", "date": "2026-12-03"}):
+            self.add(**fields)
+        before = [{k: v for k, v in e.items() if k != "id"} for e in self.expenses()]
+        exported = self.client.get("/expenses/export").get_data(as_text=True)
+        sql(f"TRUNCATE {TABLES}")
+        self.assertEqual(self.send(exported).status_code, 201)
+        self.assertEqual([{k: v for k, v in e.items() if k != "id"} for e in self.expenses()], before)
 
 
 class SummaryTest(ApiTest):

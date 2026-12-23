@@ -1,12 +1,15 @@
 """Expense Tracker API: a Flask app that keeps track of your expenses in PostgreSQL."""
 import calendar
+import csv
+import io
 import os
 from contextlib import contextmanager
 from datetime import date, timedelta
 from decimal import ROUND_DOWN, Decimal
 
 import psycopg2
-from flask import Blueprint, Flask, current_app, g, jsonify, request
+import psycopg2.extras
+from flask import Blueprint, Flask, Response, current_app, g, jsonify, request
 from flask.json.provider import DefaultJSONProvider
 from werkzeug.exceptions import HTTPException, NotFound
 
@@ -19,6 +22,9 @@ ID_MOST = 2147483647  # the largest id a SERIAL column holds
 FILTERS = ("from", "to", "month", "category", "q")
 PAGE = 50  # expenses per page unless the client asks for a different number, up to PAGE_MOST
 PAGE_MOST = 500
+CSV_COLUMNS = ("date", "title", "amount", "category")
+FORMULA_STARTS = ("=", "+", "-", "@")
+PROBLEMS_SHOWN = 20
 
 api = Blueprint("api", __name__)
 
@@ -218,6 +224,92 @@ def summary():
     rows = run(f"SELECT lower(category), SUM(amount), COUNT(*) FROM expenses{where} GROUP BY 1 ORDER BY 2 DESC, 1",
                params)
     return jsonify([{"category": name, "total": float(total), "count": count} for name, total, count in rows])
+
+
+def spreadsheet_safe(value):
+    """Spreadsheets run a cell that starts with = + - or @ as a formula, so a title like =HYPERLINK(...) could do
+    something when the file is opened. A ' in front makes them show it as plain text instead."""
+    return "'" + value if value.startswith(FORMULA_STARTS) else value
+
+
+def unescape(value):
+    """Undoes spreadsheet_safe, so a file exported here imports back exactly."""
+    return value[1:] if value.startswith("'") and value[1:].startswith(FORMULA_STARTS) else value
+
+
+@api.get("/expenses/export")
+def export_expenses():
+    """The expenses that match the filters as a CSV file, oldest first, ready for a spreadsheet."""
+    where, params = filters(request.args)
+    rows = run(f"SELECT date, title, amount, category FROM expenses{where} ORDER BY date, id", params)
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(CSV_COLUMNS)
+    for day, title, amount, category in rows:
+        writer.writerow([day.isoformat(), spreadsheet_safe(title), amount, spreadsheet_safe(category or "")])
+    return Response(out.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": 'attachment; filename="expenses.csv"'})
+
+
+def uploaded_text():
+    """The CSV file sent: as the whole body, or as a form field (curl -F file=@expenses.csv)."""
+    if request.mimetype == "multipart/form-data":
+        upload = next(iter(request.files.values()), None)
+        if upload is None:
+            raise Invalid("Send the CSV file as the body, or as a form field with curl -F file=@expenses.csv")
+        data = upload.read()
+    else:
+        data = request.get_data()
+    try:
+        return data.decode("utf-8-sig")  # -sig drops the invisible mark Excel puts at the start of the file
+    except UnicodeDecodeError:
+        raise Invalid("The file must be UTF-8 text") from None
+
+
+@api.post("/expenses/import")
+def import_expenses():
+    """Adds every row of a CSV file, or none of them. The first row names the columns: title and amount, and if
+    you like category and date (a row without a date gets today's); other columns are ignored. If any row has
+    a problem, nothing is saved and the answer lists the problems by line."""
+    check_parameters(request.args, ())
+    reader = csv.DictReader(io.StringIO(uploaded_text(), newline=""))
+    try:
+        if not reader.fieldnames:
+            raise Invalid("The file is empty")
+        columns = [name.strip().lower() for name in reader.fieldnames]
+        for name in CSV_COLUMNS:
+            if columns.count(name) > 1:
+                raise Invalid(f"The file has more than one {name} column")
+        missing = [name for name in ("title", "amount") if name not in columns]
+        if missing:
+            raise Invalid(f"The first row must name the columns, with at least title and amount. Missing: "
+                          f"{', '.join(missing)}")
+        reader.fieldnames = columns
+        values, problems = [], []
+        for record in reader:
+            sent = {}
+            for name in validate.FIELDS:
+                value = (record.get(name) or "").strip()
+                if value:  # an empty cell counts as not given
+                    sent[name] = unescape(value)
+            try:
+                fields = validate.expense(sent)
+            except Invalid as problem:
+                problems.append({"line": reader.line_num, "error": str(problem)})
+                continue
+            values.append((fields["title"], fields["amount"], fields.get("category"), fields.get("date") or today()))
+    except csv.Error as error:
+        raise Invalid(f"Line {reader.line_num} isn't valid CSV: {error}") from None
+    if problems:
+        return jsonify({"error": f"Nothing was imported, because {len(problems)} of the rows have problems. "
+                                 "Fix them and send the whole file again.",
+                        "problems": problems[:PROBLEMS_SHOWN]}), 400
+    if not values:
+        raise Invalid("The file has no expenses in it, only the first row")
+    with transaction() as cursor:  # one transaction: every row is saved, or none
+        psycopg2.extras.execute_values(
+            cursor, "INSERT INTO expenses (title, amount, category, date) VALUES %s", values, page_size=1000)
+    return jsonify({"imported": len(values), "total": money(sum(row[1] for row in values))}), 201
 
 
 def budget_category(name):
