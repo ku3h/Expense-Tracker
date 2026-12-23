@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app import create_app  # noqa: E402
 
 URL = os.getenv("TEST_DATABASE_URL", "")
-TABLES = "expenses"
+TABLES = "expenses, budgets"
 
 
 def setUpModule():
@@ -283,6 +283,91 @@ class FilterTest(ApiTest):
             {"category": "transport", "total": 30.0, "count": 1},
         ])
         self.assertError(self.client.get("/expenses/summary?limit=5"), 400, "Unknown parameter: limit")
+
+
+class BudgetTest(ApiTest):
+    def test_sets_changes_lists_and_deletes(self):
+        response = self.client.put("/budgets/Food", json={"monthly_limit": 250})
+        self.assertEqual((response.status_code, self.json(response)),
+                         (200, {"category": "food", "monthly_limit": 250.0}))
+        self.client.put("/budgets/eating%20out", json={"monthly_limit": "80.50"})
+        self.client.put("/budgets/food", json={"monthly_limit": 300})  # a second time changes it
+        self.assertEqual(self.json(self.client.get("/budgets")), [
+            {"category": "eating out", "monthly_limit": 80.5},
+            {"category": "food", "monthly_limit": 300.0},
+        ])
+        self.assertEqual(self.client.delete("/budgets/FOOD").status_code, 204)
+        self.assertError(self.client.delete("/budgets/food"), 404, "No budget for food")
+        self.assertEqual(self.json(self.client.get("/budgets")), [{"category": "eating out", "monthly_limit": 80.5}])
+
+    def test_turns_away_bad_budgets(self):
+        cases = [
+            ("/budgets/food", {}, "monthly_limit is required"),
+            ("/budgets/food", {"monthly_limit": 0}, "monthly_limit must be more than 0"),
+            ("/budgets/food", {"monthly_limit": "lots"}, "monthly_limit must be a number"),
+            ("/budgets/food", {"monthly_limit": 1.234}, "at most 2 decimal places"),
+            ("/budgets/food", {"monthly_limit": 5, "period": "week"}, "Unknown field: period"),
+            ("/budgets/food", [300], "JSON object"),
+            ("/budgets/%20", {"monthly_limit": 5}, "category can't be empty"),
+            ("/budgets/" + "x" * 51, {"monthly_limit": 5}, "category can be at most 50 characters"),
+        ]
+        for path, body, words in cases:
+            with self.subTest(path=path, body=body):
+                self.assertError(self.client.put(path, json=body), 400, words)
+        self.assertEqual(self.json(self.client.get("/budgets")), [])
+
+
+class MonthlyReportTest(ApiTest):
+    # Today is 23 December 2026, so 9 days of December are left, counting today
+    def setUp(self):
+        super().setUp()
+        self.add(title="Rent", amount=900, category="rent", date="2026-12-01")
+        self.add(title="Groceries", amount=120.4, category="food", date="2026-12-05")
+        self.add(title="Lunch", amount=40, category="food", date="2026-12-12")
+        self.add(title="Pizza", amount=22, category="food", date="2026-12-22")
+        self.add(title="Gift", amount=35, date="2026-12-20")
+        self.add(title="November rent", amount=900, category="rent", date="2026-11-01")
+        self.add(title="November food", amount=210, category="food", date="2026-11-14")
+        for category, limit in (("food", 250), ("rent", 900), ("fun", 50)):
+            self.client.put(f"/budgets/{category}", json={"monthly_limit": limit})
+
+    def test_this_month(self):
+        self.assertEqual(self.json(self.client.get("/reports/monthly")), {
+            "month": "2026-12",
+            "spent": 1117.4,
+            "previous_month_spent": 1110.0,
+            "days_left": 9,
+            "categories": [
+                {"category": "rent", "spent": 900.0, "count": 1, "budget": 900.0, "left": 0.0, "left_per_day": None},
+                # 67.60 over 9 days is 7.5111..., rounded down so keeping to it never overspends
+                {"category": "food", "spent": 182.4, "count": 3, "budget": 250.0, "left": 67.6, "left_per_day": 7.51},
+                {"category": None, "spent": 35.0, "count": 1, "budget": None, "left": None, "left_per_day": None},
+                # A budget with nothing spent from it yet still shows up
+                {"category": "fun", "spent": 0.0, "count": 0, "budget": 50.0, "left": 50.0, "left_per_day": 5.55},
+            ],
+        })
+
+    def test_over_budget_shows_as_negative_left(self):
+        self.add(title="Big shop", amount=100, category="food", date="2026-12-23")
+        food = next(c for c in self.json(self.client.get("/reports/monthly"))["categories"] if c["category"] == "food")
+        self.assertEqual((food["spent"], food["left"], food["left_per_day"]), (282.4, -32.4, None))
+
+    def test_a_past_month_has_no_days_left(self):
+        report = self.json(self.client.get("/reports/monthly?month=2026-11"))
+        self.assertEqual((report["month"], report["spent"], report["previous_month_spent"], report["days_left"]),
+                         ("2026-11", 1110.0, 0.0, 0))
+        self.assertEqual([(c["category"], c["left"], c["left_per_day"]) for c in report["categories"]],
+                         [("rent", 0.0, None), ("food", 40.0, None), ("fun", 50.0, None)])
+
+    def test_a_month_to_come_has_all_its_days_left(self):
+        report = self.json(self.client.get("/reports/monthly?month=2027-02"))
+        self.assertEqual((report["spent"], report["days_left"]), (0.0, 28))
+        self.assertEqual([(c["category"], c["left_per_day"]) for c in report["categories"]],
+                         [("food", 8.92), ("fun", 1.78), ("rent", 32.14)])
+
+    def test_turns_away_bad_parameters(self):
+        self.assertError(self.client.get("/reports/monthly?month=2026-00"), 400, "month must look like 2026-12")
+        self.assertError(self.client.get("/reports/monthly?from=2026-12-01"), 400, "Unknown parameter: from")
 
 
 class SummaryTest(ApiTest):

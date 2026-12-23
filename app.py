@@ -2,8 +2,8 @@
 import calendar
 import os
 from contextlib import contextmanager
-from datetime import date
-from decimal import Decimal
+from datetime import date, timedelta
+from decimal import ROUND_DOWN, Decimal
 
 import psycopg2
 from flask import Blueprint, Flask, current_app, g, jsonify, request
@@ -109,12 +109,16 @@ def like_pattern(words):
     return "%" + words.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
-def filters(args, allowed=FILTERS):
-    """The WHERE clause and its parameters for the filters in the query string:
-    from and to (dates, both included), or month; category; and q, words to look for in titles."""
+def check_parameters(args, allowed):
     for name in args:
         if name not in allowed:
             raise Invalid(f"Unknown parameter: {name[:50]}. This endpoint takes {', '.join(allowed)}.")
+
+
+def filters(args, allowed=FILTERS):
+    """The WHERE clause and its parameters for the filters in the query string:
+    from and to (dates, both included), or month; category; and q, words to look for in titles."""
+    check_parameters(args, allowed)
     clauses, params = [], {}
     if "month" in args:
         if "from" in args or "to" in args:
@@ -141,6 +145,10 @@ def filters(args, allowed=FILTERS):
         params["q"] = like_pattern(validate.search(args["q"]))
         clauses.append("title ILIKE %(q)s")
     return (" WHERE " + " AND ".join(clauses) if clauses else ""), params
+
+
+def money(amount):
+    return None if amount is None else float(amount)
 
 
 def to_expense(row):
@@ -210,6 +218,75 @@ def summary():
     rows = run(f"SELECT lower(category), SUM(amount), COUNT(*) FROM expenses{where} GROUP BY 1 ORDER BY 2 DESC, 1",
                params)
     return jsonify([{"category": name, "total": float(total), "count": count} for name, total, count in rows])
+
+
+def budget_category(name):
+    category = validate.category(name)
+    if category is None:
+        raise Invalid("category can't be empty")
+    return category
+
+
+@api.get("/budgets")
+def list_budgets():
+    rows = run("SELECT category, monthly_limit FROM budgets ORDER BY category")
+    return jsonify([{"category": category, "monthly_limit": money(limit)} for category, limit in rows])
+
+
+@api.put("/budgets/<category>")
+def set_budget(category):
+    """Sets the most to spend on a category each month, or changes it."""
+    category, limit = budget_category(category), validate.budget(json_body())
+    run("INSERT INTO budgets (category, monthly_limit) VALUES (%s, %s) "
+        "ON CONFLICT (category) DO UPDATE SET monthly_limit = EXCLUDED.monthly_limit", (category, limit))
+    return jsonify({"category": category, "monthly_limit": money(limit)})
+
+
+@api.delete("/budgets/<category>")
+def delete_budget(category):
+    category = budget_category(category)
+    if not run("DELETE FROM budgets WHERE category = %s RETURNING category", (category,)):
+        raise NotFound(f"No budget for {category}")
+    return "", 204
+
+
+@api.get("/reports/monthly")
+def monthly_report():
+    """A month's spending per category against its budget: what's left, and what that leaves for each day still
+    to come. The month is this one unless ?month=2026-11 asks for another."""
+    check_parameters(request.args, ("month",))
+    first = validate.month(request.args["month"]) if "month" in request.args else today().replace(day=1)
+    last = month_end(first)
+    before = (first - timedelta(days=1)).replace(day=1)  # the month before
+    with transaction(snapshot=True) as cursor:
+        cursor.execute("SELECT lower(category), SUM(amount), COUNT(*) FROM expenses "
+                       "WHERE date BETWEEN %s AND %s GROUP BY 1", (first, last))
+        spent = {name: (total, count) for name, total, count in cursor.fetchall()}
+        cursor.execute("SELECT category, monthly_limit FROM budgets")
+        budgets = dict(cursor.fetchall())
+        cursor.execute("SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE date BETWEEN %s AND %s",
+                       (before, first - timedelta(days=1)))
+        spent_before = cursor.fetchone()[0]
+
+    now = today()
+    if now > last:
+        days_left = 0  # a month that's over
+    else:  # today counts as a day left, since there's still time to spend in it
+        days_left = (last - max(now, first)).days + 1
+    categories = []
+    for name in set(spent) | set(budgets):  # every category spent on, and every budget, even one not spent from yet
+        total, count = spent.get(name, (Decimal(0), 0))
+        limit = budgets.get(name)
+        left = None if limit is None else limit - total
+        per_day = None
+        if left is not None and left > 0 and days_left:
+            per_day = (left / days_left).quantize(validate.CENT, ROUND_DOWN)  # down, so keeping to it never overspends
+        categories.append({"category": name, "spent": money(total), "count": count, "budget": money(limit),
+                           "left": money(left), "left_per_day": money(per_day)})
+    categories.sort(key=lambda c: (-c["spent"], c["category"] is None, c["category"] or ""))  # biggest first
+    return jsonify({"month": first.strftime("%Y-%m"), "spent": money(sum(t for t, _ in spent.values())),
+                    "previous_month_spent": money(spent_before), "days_left": days_left,
+                    "categories": categories})
 
 
 def add_error_handlers(app):

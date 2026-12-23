@@ -24,6 +24,11 @@ BEGIN
 END $$;
 
 CREATE INDEX IF NOT EXISTS expenses_newest_first ON expenses (date DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS budgets (
+    category VARCHAR(50) PRIMARY KEY,  -- in lowercase, like expenses' categories
+    monthly_limit DECIMAL(10, 2) NOT NULL CHECK (monthly_limit > 0)
+);
 """
 
 

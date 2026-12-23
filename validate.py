@@ -99,6 +99,16 @@ def search(value):
         raise Invalid("q can't be empty")
     return value
 
+def budget(data):
+    """The monthly limit from a JSON body like {"monthly_limit": 300}."""
+    if not isinstance(data, dict):
+        raise Invalid('Send the budget as a JSON object, like {"monthly_limit": 300}')
+    for name in data:
+        if name not in ("monthly_limit", "category"):  # a category sent back with a budget is ignored
+            raise Invalid(f"Unknown field: {name[:50]}. A budget has a monthly_limit.")
+    return amount(data.get("monthly_limit"), "monthly_limit")
+
+
 def expense(data, partial=False):
     """The fields of an expense from a JSON body. With partial=True (for edits), only the fields that were sent."""
     if not isinstance(data, dict):
