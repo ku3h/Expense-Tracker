@@ -577,6 +577,20 @@ class HostileInputTest(ApiTest):
         self.assertError(self.client.delete("/expenses/\u0661"), 404, "Not Found")
         self.assertEqual(self.titles(), ["Lunch"])
 
+    def test_text_that_would_act_on_a_terminal_or_run_backwards(self):
+        # C1 control codes (U+009B starts an escape sequence like ESC [) and the marks that reverse the direction
+        # of text, which can make "Lunch<U+202E>gnp.exe" show as "Lunchexe.png"
+        for text in ("Lunch\u202egnp.exe", "Lunch\u202a", "Lunch\u2066x\u2069", "Lunch\u009b2J", "Lunch\u0080"):
+            with self.subTest(text=repr(text)):
+                self.assertError(self.client.post("/expenses", json={"title": text, "amount": 5}), 400,
+                                 "title can't contain control characters")
+                self.assertError(self.client.post("/expenses", json={"title": "Lunch", "amount": 5, "category": text}),
+                                 400, "category can't contain control characters")
+        self.assertEqual(self.expenses(), [])
+        # Letters from any language, and emoji joined into one, are still welcome
+        family = "Café 東京 👨\u200d👩\u200d👧"
+        self.assertEqual(self.add(title=family, amount=5)["title"], family)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,14 @@ class Invalid(Exception):
     """The client sent something the app can't use. The message goes back to them with status 400."""
 
 
+def is_control(ch):
+    """Characters that act instead of showing: control codes, C1 ones included (U+009B starts an escape sequence,
+    as ESC [ does), and the marks that reverse the direction of text, which can make "Lunch<U+202E>gnp.exe"
+    show as "Lunchexe.png"."""
+    code = ord(ch)
+    return code < 32 or 127 <= code <= 159 or 0x202A <= code <= 0x202E or 0x2066 <= code <= 0x2069
+
+
 def text(value, name, longest):
     if not isinstance(value, str):
         raise Invalid(f"{name} must be text")
@@ -25,7 +33,7 @@ def text(value, name, longest):
         value.encode("utf-8")
     except UnicodeEncodeError:  # a lone half of an emoji, which JSON allows but the database doesn't
         raise Invalid(f"{name} has characters that aren't valid text") from None
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+    if any(is_control(ch) for ch in value):
         raise Invalid(f"{name} can't contain control characters")
     if len(value) > longest:
         raise Invalid(f"{name} can be at most {longest} characters")
