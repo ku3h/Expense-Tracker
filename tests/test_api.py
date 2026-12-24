@@ -533,5 +533,27 @@ class SchemaTest(ApiTest):
         self.assertEqual(self.json(again.get("/expenses"))["count"], 1)
 
 
+class HostileInputTest(ApiTest):
+    """What someone could send on purpose, to break the app or slip something past it."""
+
+    def test_json_nested_thousands_deep(self):
+        # Python's JSON reader gives up past about 1,000 levels with an error the app didn't expect
+        deep = "[" * 100000 + "]" * 100000
+        for response in (self.client.post("/expenses", data=deep, content_type="application/json"),
+                         self.client.put("/budgets/food", data=deep, content_type="application/json")):
+            self.assertError(response, 400, "nested too deeply")
+        self.assertEqual(self.expenses(), [])
+
+    def test_a_number_too_big_even_for_a_decimal(self):
+        # The app reads JSON numbers as exact Decimals, and an exponent past about 10 ** 18 is too big for one
+        for number in ("1e999999999999999999999", "1e-999999999999999999999"):
+            with self.subTest(number=number):
+                for response in (
+                        self.client.post("/expenses", data='{"title": "Lunch", "amount": %s}' % number),
+                        self.client.put("/budgets/food", data='{"monthly_limit": %s}' % number)):
+                    self.assertError(response, 400, "a number too big or too small to read")
+        self.assertEqual(self.expenses(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5,7 +5,7 @@ import io
 import os
 from contextlib import contextmanager
 from datetime import date, timedelta
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 
 import psycopg2
 import psycopg2.extras
@@ -100,7 +100,12 @@ def today():
 
 def json_body():
     """The request's JSON body. Any content type is accepted, so curl -d works without a header."""
-    data = request.get_json(force=True, silent=True)
+    try:
+        data = request.get_json(force=True, silent=True)  # silent=True covers JSON that's malformed, not these two:
+    except RecursionError:  # nested more than about 1,000 deep
+        raise Invalid("The JSON is nested too deeply") from None
+    except InvalidOperation:  # a number like 1e999999999999999999999, with an exponent too big for a Decimal
+        raise Invalid("The JSON has a number too big or too small to read") from None
     if data is None:
         raise Invalid('Send a JSON object in the body, like {"title": "Lunch", "amount": 12.50}')
     return data
