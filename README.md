@@ -149,3 +149,7 @@ createdb expense_tracker_test
 TEST_DATABASE_URL=postgresql://localhost/expense_tracker_test python3 -m unittest discover -s tests
 ```
 GitHub Actions runs them on Python 3.10 and 3.14 against PostgreSQL 18.
+
+## License
+
+[MIT](LICENSE)
