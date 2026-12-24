@@ -141,14 +141,30 @@ Every error comes back as JSON, `{"error": "..."}`, with a status that says what
 - Reads that take more than one query (the list's count and page, the monthly report) see one snapshot of the
   database, so their numbers always agree.
 
+## Trying to Break It
+These are things someone might send on purpose, to break the app or slip something past it. Each one used to end
+in a 500, or went through when it shouldn't have, and each has a test now:
+- JSON nested thousands of levels deep, or with a number like `1e999999999999999999999` that's too big even for an
+  exact decimal. Both get a 400 that says so.
+- An id that isn't a plain number. `/expenses/` and 5,000 nines was a 500, because Python won't read a number that
+  long, and `/expenses/١` (an Arabic one, which Python reads as 1) was another way to reach expense 1. An id is now
+  the digits 0 to 9, at most 20 of them, and anything else is a 404.
+- The monthly report for January of year 1, which has no month before it to compare with.
+- Titles and categories with characters that act instead of showing: C1 control codes like U+009B, which starts an
+  escape sequence on a terminal, and the marks that reverse the direction of text, which can make
+  `Lunch<U+202E>gnp.exe` show as `Lunchexe.png`. Letters from any language, and emoji, still work.
+- Two copies of the app (two server processes, say) getting their first request at the same moment on a new
+  database. Both tried to make the tables, and one failed. A database lock now makes the second wait for the first.
+
 ## Tests
-The 50 tests run against a real PostgreSQL database, so they check the SQL too. They delete the tables in the database
+The 57 tests run against a real PostgreSQL database, so they check the SQL too. They delete the tables in the database
 they use, so they only run on one with "test" in its name:
 ```
 createdb expense_tracker_test
 TEST_DATABASE_URL=postgresql://localhost/expense_tracker_test python3 -m unittest discover -s tests
 ```
-GitHub Actions runs them on Python 3.10 and 3.14 against PostgreSQL 18.
+The cases under Trying to Break It are in `HostileInputTest` and `SchemaTest`. GitHub Actions runs the tests on
+Python 3.10 and 3.14 against PostgreSQL 18.
 
 ## License
 
