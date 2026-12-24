@@ -554,6 +554,15 @@ class HostileInputTest(ApiTest):
                     self.assertError(response, 400, "a number too big or too small to read")
         self.assertEqual(self.expenses(), [])
 
+    def test_a_report_for_the_first_month_there_is(self):
+        # The month before January of year 1 doesn't exist, and working it out was an error
+        self.add(title="Ancient", amount=3, date="0001-01-15")
+        response = self.client.get("/reports/monthly?month=0001-01")
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        report = self.json(response)
+        self.assertEqual(report["month"], "0001-01")
+        self.assertEqual((report["spent"], report["previous_month_spent"]), (3, 0))
+
     def test_an_id_too_long_to_be_a_number_is_not_found(self):
         # Python won't read a number of more than 4,300 digits, and the id was read as one before any check ran
         for method in ("get", "patch", "delete"):

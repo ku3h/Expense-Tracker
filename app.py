@@ -365,16 +365,19 @@ def monthly_report():
     check_parameters(request.args, ("month",))
     first = validate.month(request.args["month"]) if "month" in request.args else today().replace(day=1)
     last = month_end(first)
-    before = (first - timedelta(days=1)).replace(day=1)  # the month before
     with transaction(snapshot=True) as cursor:
         cursor.execute("SELECT lower(category), SUM(amount), COUNT(*) FROM expenses "
                        "WHERE date BETWEEN %s AND %s GROUP BY 1", (first, last))
         spent = {name: (total, count) for name, total, count in cursor.fetchall()}
         cursor.execute("SELECT category, monthly_limit FROM budgets")
         budgets = dict(cursor.fetchall())
-        cursor.execute("SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE date BETWEEN %s AND %s",
-                       (before, first - timedelta(days=1)))
-        spent_before = cursor.fetchone()[0]
+        if first > date.min:
+            before = (first - timedelta(days=1)).replace(day=1)  # the month before
+            cursor.execute("SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE date BETWEEN %s AND %s",
+                           (before, first - timedelta(days=1)))
+            spent_before = cursor.fetchone()[0]
+        else:  # January of year 1 has no month before it
+            spent_before = Decimal(0)
 
     now = today()
     if now > last:
@@ -392,7 +395,8 @@ def monthly_report():
         categories.append({"category": name, "spent": money(total), "count": count, "budget": money(limit),
                            "left": money(left), "left_per_day": money(per_day)})
     categories.sort(key=lambda c: (-c["spent"], c["category"] is None, c["category"] or ""))  # biggest first
-    return jsonify({"month": first.strftime("%Y-%m"), "spent": money(sum(t for t, _ in spent.values())),
+    # Not strftime("%Y-%m"), which on some systems writes year 1 as "1" instead of "0001"
+    return jsonify({"month": f"{first.year:04d}-{first.month:02d}", "spent": money(sum(t for t, _ in spent.values())),
                     "previous_month_spent": money(spent_before), "days_left": days_left,
                     "categories": categories})
 
