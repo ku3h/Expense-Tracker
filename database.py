@@ -5,6 +5,11 @@ import psycopg2
 
 # Safe to run again and again: each statement only adds what's missing.
 SCHEMA = """
+-- Two copies of the app (two server processes, say) can get their first request at the same moment, and then
+-- both try to make the same table, and one of them fails. This lock, held until the end of the transaction,
+-- makes the second wait for the first to finish. The number is arbitrary; it only has to be the same everywhere.
+SELECT pg_advisory_xact_lock(20261224);
+
 CREATE TABLE IF NOT EXISTS expenses (
     id SERIAL PRIMARY KEY,
     title VARCHAR(100) NOT NULL,

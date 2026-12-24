@@ -8,6 +8,7 @@ import io
 import json
 import os
 import sys
+import threading
 import unittest
 from datetime import date
 
@@ -17,6 +18,7 @@ from psycopg2.extensions import parse_dsn
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import create_app  # noqa: E402
+from database import Database  # noqa: E402
 
 URL = os.getenv("TEST_DATABASE_URL", "")
 TABLES = "expenses, budgets"
@@ -518,6 +520,28 @@ class ErrorTest(ApiTest):
 
 
 class SchemaTest(ApiTest):
+    @staticmethod
+    def first_request(barrier, errors):
+        database = Database(URL)  # each server process has its own, with its own lock
+        barrier.wait(timeout=10)
+        try:
+            database.connect().close()
+        except Exception as error:
+            errors.append(f"{type(error).__name__}: {str(error).splitlines()[0]}")
+
+    def test_two_copies_of_the_app_making_the_tables_at_once(self):
+        # Eight server processes getting their first request at the same moment, on a database with no tables yet
+        for _ in range(5):
+            sql(f"DROP TABLE IF EXISTS {TABLES}")
+            barrier, errors = threading.Barrier(8), []
+            threads = [threading.Thread(target=self.first_request, args=(barrier, errors)) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(errors, [])
+        self.assertEqual(self.client.get("/expenses").status_code, 200)
+
     def test_upgrades_a_table_made_by_the_first_version(self):
         # The first version's table, holding a row it allowed and this version doesn't
         sql("""CREATE TABLE expenses (id SERIAL PRIMARY KEY, title VARCHAR(100) NOT NULL,
