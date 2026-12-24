@@ -144,8 +144,9 @@ Every error comes back as JSON, `{"error": "..."}`, with a status that says what
 ## Trying to Break It
 These are things someone might send on purpose, to break the app or slip something past it. Each one used to end
 in a 500, or went through when it shouldn't have, and each has a test now:
-- JSON nested thousands of levels deep, or with a number like `1e999999999999999999999` that's too big even for an
-  exact decimal. Both get a 400 that says so.
+- JSON nested thousands of levels deep. Python's JSON reader gives up on it at a depth that depends on the Python
+  version and the stack, with an error the app didn't catch. That's a 400 now.
+- A JSON number like `1e999999999999999999999`, too big even for an exact decimal. That's a 400 now that says so.
 - An id that isn't a plain number. `/expenses/` and 5,000 nines was a 500, because Python won't read a number that
   long, and `/expenses/١` (an Arabic one, which Python reads as 1) was another way to reach expense 1. An id is now
   the digits 0 to 9, at most 20 of them, and anything else is a 404.

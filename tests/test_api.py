@@ -561,11 +561,15 @@ class HostileInputTest(ApiTest):
     """What someone could send on purpose, to break the app or slip something past it."""
 
     def test_json_nested_thousands_deep(self):
-        # Python's JSON reader gives up past about 1,000 levels with an error the app didn't expect
+        # How deep Python's JSON reader goes depends on the Python version and the thread's stack. Where it gives up,
+        # it raises an error the app didn't expect, which was a 500. Where it reads it all, the body is a list, not
+        # an expense or a budget. Either way, the answer is a 400.
         deep = "[" * 100000 + "]" * 100000
         for response in (self.client.post("/expenses", data=deep, content_type="application/json"),
                          self.client.put("/budgets/food", data=deep, content_type="application/json")):
-            self.assertError(response, 400, "nested too deeply")
+            self.assertEqual(response.status_code, 400, response.get_data(as_text=True))
+            self.assertEqual(response.content_type, "application/json")
+            self.assertRegex(self.json(response)["error"], "nested too deeply|as a JSON object")
         self.assertEqual(self.expenses(), [])
 
     def test_a_number_too_big_even_for_a_decimal(self):
