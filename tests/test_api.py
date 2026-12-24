@@ -554,6 +554,20 @@ class HostileInputTest(ApiTest):
                     self.assertError(response, 400, "a number too big or too small to read")
         self.assertEqual(self.expenses(), [])
 
+    def test_an_id_too_long_to_be_a_number_is_not_found(self):
+        # Python won't read a number of more than 4,300 digits, and the id was read as one before any check ran
+        for method in ("get", "patch", "delete"):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)("/expenses/" + "9" * 5000, json={"amount": 1})
+                self.assertError(response, 404, "Not Found")
+
+    def test_an_id_in_other_digits_is_not_found(self):
+        # Python reads \u0661 (an Arabic one) as 1, so it was another way to write the path to expense 1
+        self.assertEqual(self.add(title="Lunch", amount=5)["id"], 1)
+        self.assertError(self.client.get("/expenses/\u0661"), 404, "Not Found")
+        self.assertError(self.client.delete("/expenses/\u0661"), 404, "Not Found")
+        self.assertEqual(self.titles(), ["Lunch"])
+
 
 if __name__ == "__main__":
     unittest.main()

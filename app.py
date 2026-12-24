@@ -12,6 +12,7 @@ import psycopg2.extras
 from flask import Blueprint, Flask, Response, current_app, g, jsonify, request
 from flask.json.provider import DefaultJSONProvider
 from werkzeug.exceptions import HTTPException, NotFound
+from werkzeug.routing import IntegerConverter
 
 import validate
 from database import Database
@@ -38,6 +39,15 @@ class JSONProvider(DefaultJSONProvider):
         return super().loads(s, **kwargs)
 
 
+class WholeNumber(IntegerConverter):
+    """The <int:...> in the paths: the digits 0 to 9, at most 20 of them. Werkzeug's own takes any number of any
+    digits Python knows, so /expenses/\u0661 (an Arabic one) was another way to reach expense 1, and
+    /expenses/999... (5,000 nines) was a 500, because Python won't read a number of more than 4,300 digits.
+    An id has at most 10, so a longer number doesn't match the path at all, whatever the method: 404."""
+
+    regex = r"[0-9]{1,20}"
+
+
 def create_app(config=None):
     """Builds the app. It connects to the database only when a request needs it, so it starts even while the
     database is down, and answers 503 until it's back."""
@@ -50,6 +60,7 @@ def create_app(config=None):
                            "DATABASE_URL=postgresql://youruser@localhost/expense_tracker")
     app.extensions["expense_db"] = Database(app.config["DATABASE_URL"])
     app.teardown_appcontext(close_connection)
+    app.url_map.converters["int"] = WholeNumber  # before the routes are added, so they use it
     app.register_blueprint(api)
     add_error_handlers(app)
     return app
